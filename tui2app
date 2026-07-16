@@ -1,0 +1,248 @@
+#!/bin/zsh
+# tui2app — turn any TUI/CLI program into a macOS desktop app.
+#
+# Generates /Applications/<Name>.app that opens your program in your own
+# terminal emulator, with its own Dock icon, window identity, and title.
+#
+# Usage:
+#   tui2app --name Lazygit --command "$(command -v lazygit)" --emoji 🐙
+#   tui2app --name K9s --command "$(command -v k9s)" --icon ./k9s.png --on-exit prompt
+#
+# Options:
+#   --name <Name>        (required) App name → /Applications/<Name>.app
+#   --command <cmd>      (required) Command line to run (evaluated by zsh)
+#   --icon <png>         App icon source image (square PNG recommended)
+#   --emoji <emoji>      Generate an icon from an emoji (used when --icon is absent)
+#   --terminal <t>       ghostty (default) | iterm2 | wezterm | terminal
+#   --on-exit <mode>     close (default) | prompt (offer restart when the command exits)
+#   --runner <script>    Advanced: use your own runner script instead of --on-exit modes
+#   --title <text>       Window title (default: "<emoji> <name>")
+#   --bundle-id <id>     Bundle identifier (default: local.tui2app.<slug>)
+#
+# Modes:
+#   ghostty  — duplicates Ghostty.app under a new bundle ID: fully independent
+#              Dock tile/icon even while running; auto-rebuilds itself after
+#              Ghostty updates. Costs a one-time ~60MB copy per app.
+#   others   — lightweight launcher that opens the chosen terminal; the window
+#              carries that terminal's identity (icon applies to the launcher
+#              tile only). First click asks for Automation permission once.
+set -euo pipefail
+trap '[[ -n "${STAGE:-}" && -d "$STAGE" ]] && rm -rf "$STAGE"' EXIT
+
+HERE="${0:A:h}"
+SELF="${0:A}"
+
+NAME= COMMAND= ICON= EMOJI= TERMINAL=ghostty ON_EXIT=close TITLE= BUNDLE_ID= RUNNER=
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --name)      NAME="$2"; shift 2 ;;
+    --command)   COMMAND="$2"; shift 2 ;;
+    --icon)      ICON="$2"; shift 2 ;;
+    --emoji)     EMOJI="$2"; shift 2 ;;
+    --terminal)  TERMINAL="$2"; shift 2 ;;
+    --on-exit)   ON_EXIT="$2"; shift 2 ;;
+    --runner)    RUNNER="$2"; shift 2 ;;
+    --title)     TITLE="$2"; shift 2 ;;
+    --bundle-id) BUNDLE_ID="$2"; shift 2 ;;
+    -h|--help)   sed -n '2,30p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "ERROR: unknown option: $1 (see --help)"; exit 1 ;;
+  esac
+done
+
+[[ -n "$NAME" ]]    || { echo "ERROR: --name is required"; exit 1 }
+[[ -n "$COMMAND" ]] || { echo "ERROR: --command is required"; exit 1 }
+[[ -n "$ICON" || -n "$EMOJI" ]] || { echo "ERROR: provide --icon <png> or --emoji <emoji>"; exit 1 }
+[[ -z "$ICON" || -f "$ICON" ]] || { echo "ERROR: icon not found: $ICON"; exit 1 }
+[[ -z "$RUNNER" || -f "$RUNNER" ]] || { echo "ERROR: runner not found: $RUNNER"; exit 1 }
+case "$ON_EXIT" in close|prompt) ;; *) echo "ERROR: --on-exit must be close or prompt"; exit 1 ;; esac
+
+SLUG="${${NAME:l}//[^a-z0-9]/-}"
+BUNDLE_ID="${BUNDLE_ID:-local.tui2app.$SLUG}"
+TITLE="${TITLE:-${EMOJI:+$EMOJI }$NAME}"
+APP="/Applications/$NAME.app"
+STAGE="$APP.build.$$"
+RES="$APP/Contents/Resources"   # final resource path (referenced by generated files)
+
+# ---- icon: source PNG (or emoji) → 1024px squircle PNG + .icns -------------
+make_icons() {
+  local dest="$1" work; work="$(mktemp -d)"
+  if [[ -n "$ICON" ]]; then
+    swift "$HERE/squircle-icon.swift" "${ICON:A}" "$work/icon-1024.png"
+  else
+    swift "$HERE/emoji-icon.swift" "$EMOJI" "$work/icon-1024.png"
+  fi
+  mkdir -p "$work/app.iconset"
+  for s in 16 32 128 256 512; do
+    sips -z $s $s "$work/icon-1024.png" --out "$work/app.iconset/icon_${s}x${s}.png" >/dev/null
+    sips -z $((s*2)) $((s*2)) "$work/icon-1024.png" --out "$work/app.iconset/icon_${s}x${s}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$work/app.iconset" -o "$dest/app.icns"
+  cp "$work/icon-1024.png" "$dest/icon.png"
+  rm -rf "$work"
+}
+
+# ---- runner: what the terminal actually executes ----------------------------
+install_runner() {
+  local dest="$1/runner.sh"
+  if [[ -n "$RUNNER" ]]; then
+    cp "${RUNNER:A}" "$dest"
+  else
+    {
+      print '#!/bin/zsh'
+      print -r -- "TITLE=${(q)TITLE}"
+      print -r -- "RUN_COMMAND=${(q)COMMAND}"
+      print -r -- "APP_NAME=${(q)NAME}"
+      cat "$HERE/templates/runner-$ON_EXIT.sh"
+    } > "$dest"
+  fi
+  chmod +x "$dest"
+}
+
+# ---- record how to rebuild this app (used by ghostty-mode auto-rebuild) -----
+install_rebuild_script() {
+  local dest="$1/rebuild.sh"
+  local args=(--name "$NAME" --command "$COMMAND" --terminal "$TERMINAL" \
+              --on-exit "$ON_EXIT" --title "$TITLE" --bundle-id "$BUNDLE_ID")
+  [[ -n "$ICON" ]]   && args+=(--icon "${ICON:A}")
+  [[ -n "$EMOJI" ]]  && args+=(--emoji "$EMOJI")
+  [[ -n "$RUNNER" ]] && args+=(--runner "${RUNNER:A}")
+  {
+    print '#!/bin/zsh'
+    print -r -- "exec ${(q)SELF} ${(j: :)${(@q)args}}"
+  } > "$dest"
+  chmod +x "$dest"
+}
+
+light_plist() {
+  cat > "$STAGE/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>$NAME</string>
+    <key>CFBundleDisplayName</key><string>$NAME</string>
+    <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
+    <key>CFBundleVersion</key><string>1.0</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleExecutable</key><string>launcher</string>
+    <key>CFBundleIconFile</key><string>app</string>
+    <key>LSUIElement</key><true/>
+</dict>
+</plist>
+EOF
+}
+
+build_light() {
+  local terminal_app="$1" launcher_body="$2"
+  mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
+  make_icons "$STAGE/Contents/Resources"
+  install_runner "$STAGE/Contents/Resources"
+  light_plist
+  {
+    print '#!/bin/zsh'
+    print -r -- "RUNNER=${(q)RES}/runner.sh"
+    print -r -- "$launcher_body"
+  } > "$STAGE/Contents/MacOS/launcher"
+  chmod +x "$STAGE/Contents/MacOS/launcher"
+  # left unsigned on purpose: launchd rejects signed bundles whose main
+  # executable is a shell script
+}
+
+case "$TERMINAL" in
+
+ghostty)
+  SRC=/Applications/Ghostty.app
+  [[ -d "$SRC" ]] || { echo "ERROR: $SRC not found"; exit 1 }
+  command -v cc >/dev/null || { echo "ERROR: cc not found (xcode-select --install)"; exit 1 }
+
+  echo "==> duplicating Ghostty.app ($(du -sh "$SRC" | cut -f1))"
+  ditto "$SRC" "$STAGE"
+
+  echo "==> rebranding bundle"
+  P="$STAGE/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$P"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleName $NAME" "$P"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable launcher" "$P"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile app" "$P"
+  /usr/libexec/PlistBuddy -c "Delete :CFBundleIconName" "$P" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $NAME" "$P" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $NAME" "$P"
+
+  make_icons "$STAGE/Contents/Resources"
+  install_runner "$STAGE/Contents/Resources"
+  install_rebuild_script "$STAGE/Contents/Resources"
+
+  cat > "$STAGE/Contents/Resources/app.conf" <<EOF
+# generated by tui2app — Ghostty config for $NAME.app
+# The command comes from a config file because CLI -e triggers an
+# unsuppressible confirmation dialog (Ghostty 1.3 security feature).
+command = $RES/runner.sh
+macos-icon = custom
+macos-custom-icon = $RES/icon.png
+quit-after-last-window-closed = true
+window-save-state = never
+auto-update = off
+confirm-close-surface = false
+EOF
+
+  # stamp of the source binary (size + mtime) so the stub can detect
+  # Ghostty updates and re-run rebuild.sh before launching
+  stat -f "%z %m" "$SRC/Contents/MacOS/ghostty" > "$STAGE/Contents/Resources/ghostty-src.stamp"
+  echo "$RES/rebuild.sh" >> "$STAGE/Contents/Resources/ghostty-src.stamp"
+
+  echo "==> compiling launcher stub"
+  cc -O2 -o "$STAGE/Contents/MacOS/launcher" "$HERE/stub.c"
+
+  echo "==> ad-hoc re-signing (editing Info.plist invalidates the original signature)"
+  codesign --force --preserve-metadata=entitlements --sign - "$STAGE/Contents/MacOS/ghostty" 2>&1 | grep -v "replacing existing signature" || true
+  codesign --force --sign - "$STAGE" 2>&1 | grep -v "replacing existing signature" || true
+  ;;
+
+iterm2)
+  [[ -d /Applications/iTerm.app ]] || { echo "ERROR: /Applications/iTerm.app not found"; exit 1 }
+  build_light iTerm 'if pgrep -f "$RUNNER" >/dev/null; then
+  exec osascript -e '\''tell application "iTerm" to activate'\''
+fi
+exec osascript \
+  -e '\''tell application "iTerm"'\'' \
+  -e "  activate" \
+  -e "  create window with default profile command \"$RUNNER\"" \
+  -e '\''end tell'\'''
+  ;;
+
+wezterm)
+  [[ -d /Applications/WezTerm.app ]] || { echo "ERROR: /Applications/WezTerm.app not found"; exit 1 }
+  build_light WezTerm 'if pgrep -f "$RUNNER" >/dev/null; then
+  exec osascript -e '\''tell application "WezTerm" to activate'\''
+fi
+exec open -na /Applications/WezTerm.app --args start -- "$RUNNER"'
+  ;;
+
+terminal)
+  build_light Terminal 'if pgrep -f "$RUNNER" >/dev/null; then
+  exec osascript -e '\''tell application "Terminal" to activate'\''
+fi
+exec osascript \
+  -e '\''tell application "Terminal"'\'' \
+  -e "  do script \"exec '\''$RUNNER'\''\"" \
+  -e "  activate" \
+  -e '\''end tell'\'''
+  ;;
+
+*)
+  echo "ERROR: --terminal must be one of: ghostty / iterm2 / wezterm / terminal"
+  exit 1
+  ;;
+esac
+
+echo "==> installing to /Applications"
+# ditto copies the quarantine xattr from the cask-installed Ghostty; strip it
+xattr -dr com.apple.quarantine "$STAGE" 2>/dev/null || true
+rm -rf "$APP"
+mv "$STAGE" "$APP"
+
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
+
+echo "done: $APP (terminal = $TERMINAL, on-exit = ${RUNNER:+custom}${RUNNER:-$ON_EXIT})"
